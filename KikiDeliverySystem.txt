@@ -1,0 +1,185 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace KikiDeliverySystem
+{
+    // ==========================================
+    // MODELS
+    // ==========================================
+    public record Package(string Id, int Weight, int Distance, string OfferCode);
+
+    public class DeliveryReport
+    {
+        public string Id { get; set; } = string.Empty;
+        public double Discount { get; set; }
+        public double FinalCost { get; set; }
+        public double DeliveryTime { get; set; }
+    }
+
+    // ==========================================
+    // INTERFACES (Dependency Inversion)
+    // ==========================================
+    public interface IDiscountService
+    {
+        double Calculate(string code, int weight, int distance, double totalCost);
+    }
+
+    public interface IShipmentOptimizer
+    {
+        List<Package> Optimize(List<Package> packages, int maxLoad);
+    }
+
+    // ==========================================
+    // CORE SERVICES (Single Responsibility)
+    // ==========================================
+    
+    // Open/Closed: New discount rules can be added here easily
+    public class DiscountService : IDiscountService
+    {
+        public double Calculate(string code, int weight, int distance, double totalCost)
+        {
+            return code switch
+            {
+                "OFR001" when distance < 200 && weight >= 70 && weight <= 200 => totalCost * 0.10,
+                "OFR002" when distance >= 50 && distance <= 150 && weight >= 100 && weight <= 250 => totalCost * 0.07,
+                "OFR003" when distance >= 50 && distance <= 250 && weight >= 10 && weight <= 150 => totalCost * 0.05,
+                _ => 0
+            };
+        }
+    }
+
+    public class ShipmentOptimizer : IShipmentOptimizer
+    {
+        public List<Package> Optimize(List<Package> packages, int maxLoad)
+        {
+            // Generates all valid combinations and sorts by user criteria
+            var validBatches = GetAllCombinations(packages, maxLoad);
+
+            return validBatches
+                .OrderByDescending(b => b.Count)                   // 1. Max Packages
+                .ThenByDescending(b => b.Sum(p => p.Weight))       // 2. Max Weight
+                .ThenBy(b => b.Sum(p => p.Distance))               // 3. Min Distance (Delivered first)
+                .FirstOrDefault() ?? new List<Package>();
+        }
+
+        private List<List<Package>> GetAllCombinations(List<Package> list, int maxWeight)
+        {
+            var result = new List<List<Package>>();
+            int n = list.Count;
+            for (int i = 1; i < (1 << n); i++)
+            {
+                var combo = new List<Package>();
+                for (int j = 0; j < n; j++)
+                    if ((i & (1 << j)) != 0) combo.Add(list[j]);
+
+                if (combo.Sum(p => p.Weight) <= maxWeight)
+                    result.Add(combo);
+            }
+            return result;
+        }
+    }
+
+    // ==========================================
+    // ORCHESTRATOR
+    // ==========================================
+    public class DeliveryManager
+    {
+        private readonly IShipmentOptimizer _optimizer;
+        private readonly IDiscountService _discountService;
+
+        public DeliveryManager(IShipmentOptimizer optimizer, IDiscountService discountService)
+        {
+            _optimizer = optimizer;
+            _discountService = discountService;
+        }
+
+        public List<DeliveryReport> Execute(List<Package> packages, int vehicles, int speed, int maxLoad, double baseCost)
+        {
+            var results = new List<DeliveryReport>();
+            var remaining = new List<Package>(packages);
+            double[] vehicleTimers = new double[vehicles];
+
+            while (remaining.Count > 0)
+            {
+                var batch = _optimizer.Optimize(remaining, maxLoad);
+                
+                // Pick vehicle available soonest
+                int vIdx = Array.IndexOf(vehicleTimers, vehicleTimers.Min());
+                double startTime = vehicleTimers[vIdx];
+                double longestTripInBatch = 0;
+
+                foreach (var p in batch)
+                {
+                    double grossCost = baseCost + (p.Weight * 10) + (p.Distance * 5);
+                    double discount = _discountService.Calculate(p.OfferCode, p.Weight, p.Distance, grossCost);
+                    double travelTime = (double)p.Distance / speed;
+
+                    results.Add(new DeliveryReport {
+                        Id = p.Id,
+                        Discount = Math.Floor(discount),
+                        FinalCost = Math.Floor(grossCost - discount),
+                        DeliveryTime = Math.Round(startTime + travelTime, 2)
+                    });
+
+                    longestTripInBatch = Math.Max(longestTripInBatch, travelTime);
+                    remaining.Remove(p);
+                }
+
+                // Vehicle return time = Start + 2 * Longest Trip
+                vehicleTimers[vIdx] = startTime + (2 * longestTripInBatch);
+            }
+            return results;
+        }
+    }
+
+    // ==========================================
+    // MAIN ENTRY POINT
+    // ==========================================
+    class Program
+    {
+        static void Main(string[] args)
+        {
+            Console.WriteLine("--- Kiki's Delivery Time Estimator ---");
+
+            // 1. Dependency Injection Setup
+            var manager = new DeliveryManager(new ShipmentOptimizer(), new DiscountService());
+
+            // 2. Default Input (Can be replaced with Console.ReadLine logic)
+            double baseDeliveryCost = 100;
+            int noOfPackages = 5;
+
+            var packages = new List<Package>
+            {
+                new("PKG1", 50, 30, "OFR001"),
+                new("PKG2", 75, 125, "OFFR0008"),
+                new("PKG3", 175, 100, "OFR003"),
+                new("PKG4", 110, 60, "OFR002"),
+                new("PKG5", 155, 95, "NA")
+            };
+
+            int noOfVehicles = 2;
+            int maxSpeed = 70;
+            int maxLoad = 200;
+
+            // 3. Execution
+            var reports = manager.Execute(packages, noOfVehicles, maxSpeed, maxLoad, baseDeliveryCost);
+
+            // 4. Scannable Output
+            Console.WriteLine("\nRESULTS:");
+            Console.WriteLine("------------------------------------------------------------");
+            Console.WriteLine("{0,-10} {1,-10} {2,-15} {3,-10}", "Pkg ID", "Discount", "Total Cost", "Est. Time");
+            Console.WriteLine("------------------------------------------------------------");
+
+            foreach (var report in reports.OrderBy(r => r.Id))
+            {
+                Console.WriteLine("{0,-10} {1,-10} {2,-15} {3,-10:F2}", 
+                    report.Id, report.Discount, report.FinalCost, report.DeliveryTime);
+            }
+            
+            Console.WriteLine("------------------------------------------------------------");
+            Console.WriteLine("Press any key to exit...");
+            Console.ReadKey();
+        }
+    }
+}
